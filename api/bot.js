@@ -1,7 +1,7 @@
 const TelegramBot = require('node-telegram-bot-api');
 
 const BOT_TOKEN = '9081579113:AAEN8-8NCy2P8QILB1HJO4TEwQCls0-4C-I';
-const GEMINI_API_KEY = 'AQ.Ab8RN6KW-dt83jDcdJR6j300mz7Ph8rALN0WQhQ4Vv-h_LkPxA';
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const LOGO_URL = 'https://raw.githubusercontent.com/nasiul75-coder/bublo/main/logo.jpg';
 
 // Short-term conversation memory
@@ -14,31 +14,32 @@ function formatToTelegramHTML(text) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
-  // Code blocks ```...```
   html = html.replace(/```(?:\w+)?\n([\s\S]*?)```/g, '<pre><code>$1</code></pre>');
-  // Inline code `...`
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
-  // Bold **...**
   html = html.replace(/\*\*([\s\S]+?)\*\*/g, '<b>$1</b>');
-  // Headings ### ...
   html = html.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
-  // Bullet points * item -> • item
   html = html.replace(/^\s*[\*\-]\s+/gm, '• ');
 
   return html;
 }
 
 async function askGemini(chatId, userMessage) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`;
+  if (!GEMINI_API_KEY) {
+    throw new Error('Vercel Environment Variables mein GEMINI_API_KEY set nahi hai!');
+  }
 
-  // Last 8 turns ki memory maintain karna
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+
   const history = chatHistory.get(chatId) || [];
   history.push({ role: 'user', parts: [{ text: userMessage }] });
   const recentHistory = history.slice(-8);
 
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      'X-goog-api-key': GEMINI_API_KEY
+    },
     body: JSON.stringify({
       system_instruction: {
         parts: [
@@ -200,12 +201,11 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true });
       }
 
-      // 3. Ask Gemini AI (No Limit)
+      // 3. Ask Gemini AI (Unlimited)
       await bot.sendChatAction(chatId, 'typing');
       const aiReply = await askGemini(chatId, text);
       const formattedReply = formatToTelegramHTML(aiReply);
 
-      // Telegram 4096 char limit handling
       if (formattedReply.length <= 4096) {
         await sendSafeHTML(bot, chatId, formattedReply);
       } else {
