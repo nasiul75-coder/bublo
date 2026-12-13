@@ -7,7 +7,6 @@ const LOGO_URL = 'https://raw.githubusercontent.com/nasiul75-coder/bublo/main/lo
 // Short-term conversation memory
 const chatHistory = new Map();
 
-// Gemini ke Markdown ko Telegram-safe HTML mein convert karna
 function formatToTelegramHTML(text) {
   let html = text
     .replace(/&/g, '&amp;')
@@ -32,44 +31,62 @@ async function askGemini(chatId, userMessage) {
 
   const history = chatHistory.get(chatId) || [];
   history.push({ role: 'user', parts: [{ text: userMessage }] });
-  const recentHistory = history.slice(-8);
+  const recentHistory = history.slice(-6);
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-goog-api-key': GEMINI_API_KEY
-    },
-    body: JSON.stringify({
-      system_instruction: {
-        parts: [
-          {
-            text:
-              "You are Bublo, a sharp, warm, friendly, and professional AI assistant on Telegram. " +
-              "Give well-structured, clear, and attractive answers using short paragraphs, bullet points, and bold text for key points. " +
-              "Keep answers concise unless the user asks for deep detail. Use emojis tastefully. " +
-              "Always reply in the same language/style the user uses (English, Hindi, or Hinglish)."
-          }
-        ]
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8500);
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-goog-api-key': GEMINI_API_KEY
       },
-      contents: recentHistory
-    })
-  });
+      body: JSON.stringify({
+        system_instruction: {
+          parts: [
+            {
+              text:
+                "You are Bublo, a sharp, warm, friendly, and professional AI assistant on Telegram. " +
+                "Give clear, attractive, and concise answers using short paragraphs, bullet points, and bold text. " +
+                "Use emojis tastefully. Reply in the same language the user uses (English, Hindi, or Hinglish)."
+            }
+          ]
+        },
+        contents: recentHistory,
+        generationConfig: {
+          maxOutputTokens: 800,
+          thinkingConfig: {
+            thinkingBudget: 0
+          }
+        }
+      })
+    });
 
-  const data = await response.json();
+    const data = await response.json();
 
-  if (!response.ok) {
-    throw new Error(data.error?.message || 'Gemini API error');
+    if (!response.ok) {
+      throw new Error(data.error?.message || 'Gemini API error');
+    }
+
+    const replyText =
+      data.candidates?.[0]?.content?.parts?.[0]?.text ||
+      "Thoda glitch aa gaya, ek baar phir se bhejna 😅";
+
+    recentHistory.push({ role: 'model', parts: [{ text: replyText }] });
+    chatHistory.set(chatId, recentHistory.slice(-6));
+
+    return replyText;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('AI reply thoda slow ho gaya, ek baar phir se bhejo!');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
   }
-
-  const replyText =
-    data.candidates?.[0]?.content?.parts?.[0]?.text ||
-    "Thoda glitch aa gaya, ek baar phir se bhejna 😅";
-
-  recentHistory.push({ role: 'model', parts: [{ text: replyText }] });
-  chatHistory.set(chatId, recentHistory.slice(-8));
-
-  return replyText;
 }
 
 async function sendSafeHTML(bot, chatId, htmlText, extra = {}) {
@@ -102,7 +119,6 @@ module.exports = async (req, res) => {
   const update = req.body;
 
   try {
-    // 1. Handle Inline Button Clicks
     if (update.callback_query) {
       const query = update.callback_query;
       const chatId = query.message.chat.id;
@@ -142,7 +158,6 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ok: true });
     }
 
-    // 2. Handle Normal Messages & Commands
     if (update.message && update.message.text) {
       const chatId = update.message.chat.id;
       const text = update.message.text.trim();
@@ -201,7 +216,6 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true });
       }
 
-      // 3. Ask Gemini AI (Unlimited)
       await bot.sendChatAction(chatId, 'typing');
       const aiReply = await askGemini(chatId, text);
       const formattedReply = formatToTelegramHTML(aiReply);
@@ -222,9 +236,9 @@ module.exports = async (req, res) => {
     if (update.message?.chat?.id) {
       await bot.sendMessage(
         update.message.chat.id,
-        `⚠️ Thoda technical issue aa gaya, thodi der baad try karna!\n(${error.message})`
+        `⚠️ ${error.message}`
       );
     }
-    return res.status(200).json({ ok: false });
+    return res.status(200).json({ ok: true });
   }
 };
