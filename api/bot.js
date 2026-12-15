@@ -10,11 +10,9 @@ const FORCE_CHANNEL_ID = '-1005976643399';
 
 const BRAND_FOOTER = `\n\n━━━━━━━━━━━━━━━━━━\n👨‍💻 <b>Developed by:</b> IMAGINARY XD\n⚡ <b>Powered by:</b> INSTA CREDIT`;
 
-// Fastest models first — auto-fallback if any model has high demand
+// Fast primary model + reliable backup
 const MODELS = [
   'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.0-flash',
   'gemini-flash-latest'
 ];
 
@@ -46,7 +44,6 @@ async function sendSafeHTML(bot, chatId, htmlText, extra = {}) {
   }
 }
 
-// Check if user has joined the mandatory channel (with 5-min speed cache)
 async function isUserMember(bot, userId, forceFresh = false) {
   if (!forceFresh) {
     const expiresAt = memberCache.get(userId);
@@ -127,10 +124,10 @@ async function sendWelcome(bot, chatId, firstName) {
   }
 }
 
-async function callGeminiModel(model, payload) {
+async function callGeminiModel(model, payload, timeoutMs) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 9000);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(url, {
@@ -145,6 +142,9 @@ async function callGeminiModel(model, payload) {
     const data = await response.json();
     return { ok: response.ok, status: response.status, data };
   } catch (err) {
+    if (err.name === 'AbortError') {
+      return { ok: false, status: 408, error: 'Server took too long to respond.' };
+    }
     return { ok: false, status: 0, error: err.message };
   } finally {
     clearTimeout(timeout);
@@ -160,13 +160,12 @@ async function askGemini(chatId, userMessage) {
   history.push({ role: 'user', parts: [{ text: userMessage }] });
   const recentHistory = history.slice(-6);
 
-  let lastError = 'AI servers are busy right now. Please try again in a few seconds!';
+  const deadline = Date.now() + 25000;
+  let lastError = 'AI servers are busy right now. Please try again in a moment!';
 
   for (const model of MODELS) {
-    const generationConfig = { maxOutputTokens: 700 };
-    if (model === 'gemini-2.5-flash' || model === 'gemini-flash-latest') {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
-    }
+    const timeLeft = deadline - Date.now();
+    if (timeLeft < 3000) break;
 
     const payload = {
       system_instruction: {
@@ -180,10 +179,12 @@ async function askGemini(chatId, userMessage) {
         ]
       },
       contents: recentHistory,
-      generationConfig
+      generationConfig: {
+        maxOutputTokens: 700
+      }
     };
 
-    const result = await callGeminiModel(model, payload);
+    const result = await callGeminiModel(model, payload, Math.min(18000, timeLeft));
 
     if (result.ok) {
       const replyText =
@@ -287,7 +288,6 @@ module.exports = async (req, res) => {
       const text = update.message.text.trim();
       const firstName = update.message.from?.first_name || 'Friend';
 
-      // Always check live on /start, use fast cache on normal chat
       const joined = await isUserMember(bot, userId, text === '/start');
       if (!joined) {
         await sendJoinGate(bot, chatId, firstName);
@@ -333,7 +333,7 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true });
       }
 
-      // 3. Ask Gemini AI (with auto-fallback)
+      // 3. Ask Gemini AI
       bot.sendChatAction(chatId, 'typing').catch(() => {});
       const aiReply = await askGemini(chatId, text);
       const formattedReply = formatToTelegramHTML(aiReply);
