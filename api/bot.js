@@ -10,8 +10,17 @@ const FORCE_CHANNEL_ID = '-1005976643399';
 
 const BRAND_FOOTER = `\n\n━━━━━━━━━━━━━━━━━━\n👨‍💻 <b>Developed by:</b> IMAGINARY XD\n⚡ <b>Powered by:</b> INSTA CREDIT`;
 
-// Short-term conversation memory
+// Fastest models first — auto-fallback if any model has high demand
+const MODELS = [
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
+  'gemini-2.0-flash',
+  'gemini-flash-latest'
+];
+
+// Short-term conversation memory & membership cache
 const chatHistory = new Map();
+const memberCache = new Map();
 
 function formatToTelegramHTML(text) {
   let html = text
@@ -37,11 +46,23 @@ async function sendSafeHTML(bot, chatId, htmlText, extra = {}) {
   }
 }
 
-// Check if user has joined the mandatory channel
-async function isUserMember(bot, userId) {
+// Check if user has joined the mandatory channel (with 5-min speed cache)
+async function isUserMember(bot, userId, forceFresh = false) {
+  if (!forceFresh) {
+    const expiresAt = memberCache.get(userId);
+    if (expiresAt && Date.now() < expiresAt) {
+      return true;
+    }
+  }
   try {
     const member = await bot.getChatMember(FORCE_CHANNEL_ID, userId);
-    return ['member', 'administrator', 'creator'].includes(member.status);
+    const joined = ['member', 'administrator', 'creator'].includes(member.status);
+    if (joined) {
+      memberCache.set(userId, Date.now() + 5 * 60 * 1000);
+    } else {
+      memberCache.delete(userId);
+    }
+    return joined;
   } catch (err) {
     console.error('Membership check error:', err.message);
     return false;
@@ -106,10 +127,10 @@ async function sendWelcome(bot, chatId, firstName) {
   }
 }
 
-async function callGeminiAPI(payload) {
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent';
+async function callGeminiModel(model, payload) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 24000);
+  const timeout = setTimeout(() => controller.abort(), 9000);
 
   try {
     const response = await fetch(url, {
@@ -123,6 +144,8 @@ async function callGeminiAPI(payload) {
     });
     const data = await response.json();
     return { ok: response.ok, status: response.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: err.message };
   } finally {
     clearTimeout(timeout);
   }
@@ -137,51 +160,46 @@ async function askGemini(chatId, userMessage) {
   history.push({ role: 'user', parts: [{ text: userMessage }] });
   const recentHistory = history.slice(-6);
 
-  const basePayload = {
-    system_instruction: {
-      parts: [
-        {
-          text:
-            "You are Bublo, a sharp, friendly, and professional AI assistant on Telegram, developed by IMAGINARY XD and powered by INSTA CREDIT. " +
-            "Always reply in clear, natural, and well-structured English (unless the user explicitly asks for another language). " +
-            "Use short paragraphs, bullet points, and bold text for readability. Keep answers concise, accurate, and engaging with light emojis."
-        }
-      ]
-    },
-    contents: recentHistory,
-    generationConfig: {
-      maxOutputTokens: 800,
-      thinkingConfig: { thinkingBudget: 0 }
-    }
-  };
+  let lastError = 'AI servers are busy right now. Please try again in a few seconds!';
 
-  try {
-    let result = await callGeminiAPI(basePayload);
-
-    // Fallback if model rejects thinkingConfig
-    if (!result.ok && result.status === 400) {
-      delete basePayload.generationConfig.thinkingConfig;
-      result = await callGeminiAPI(basePayload);
+  for (const model of MODELS) {
+    const generationConfig = { maxOutputTokens: 700 };
+    if (model === 'gemini-2.5-flash' || model === 'gemini-flash-latest') {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
     }
 
-    if (!result.ok) {
-      throw new Error(result.data?.error?.message || 'AI server error. Please try again.');
+    const payload = {
+      system_instruction: {
+        parts: [
+          {
+            text:
+              "You are Bublo, a sharp, friendly, and professional AI assistant on Telegram, developed by IMAGINARY XD and powered by INSTA CREDIT. " +
+              "Always reply in clear, natural, and well-structured English (unless the user explicitly asks for another language). " +
+              "Use short paragraphs, bullet points, and bold text for readability. Keep answers concise, accurate, and engaging with light emojis."
+          }
+        ]
+      },
+      contents: recentHistory,
+      generationConfig
+    };
+
+    const result = await callGeminiModel(model, payload);
+
+    if (result.ok) {
+      const replyText =
+        result.data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+        "I couldn't generate a response right now. Please try again!";
+
+      recentHistory.push({ role: 'model', parts: [{ text: replyText }] });
+      chatHistory.set(chatId, recentHistory.slice(-6));
+      return replyText;
     }
 
-    const replyText =
-      result.data?.candidates?.[0]?.content?.parts?.[0]?.text ||
-      "I couldn't generate a response right now. Please try again!";
-
-    recentHistory.push({ role: 'model', parts: [{ text: replyText }] });
-    chatHistory.set(chatId, recentHistory.slice(-6));
-
-    return replyText;
-  } catch (err) {
-    if (err.name === 'AbortError') {
-      throw new Error('The AI server is busy right now. Please send your message again in a moment!');
-    }
-    throw err;
+    lastError = result.data?.error?.message || result.error || lastError;
+    console.error(`Model ${model} failed (${result.status}):`, lastError);
   }
+
+  throw new Error(lastError);
 }
 
 module.exports = async (req, res) => {
@@ -202,7 +220,7 @@ module.exports = async (req, res) => {
       const action = query.data;
 
       if (action === 'verify_join') {
-        const joined = await isUserMember(bot, userId);
+        const joined = await isUserMember(bot, userId, true);
         if (!joined) {
           await bot.answerCallbackQuery(query.id, {
             text: '❌ You have not joined the channel yet! Please join first, then tap Verify again.',
@@ -216,7 +234,6 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true });
       }
 
-      // Block other buttons if user left the channel
       const joined = await isUserMember(bot, userId);
       if (!joined) {
         await bot.answerCallbackQuery(query.id, {
@@ -270,8 +287,8 @@ module.exports = async (req, res) => {
       const text = update.message.text.trim();
       const firstName = update.message.from?.first_name || 'Friend';
 
-      // Mandatory Join Gate for EVERY command & message
-      const joined = await isUserMember(bot, userId);
+      // Always check live on /start, use fast cache on normal chat
+      const joined = await isUserMember(bot, userId, text === '/start');
       if (!joined) {
         await sendJoinGate(bot, chatId, firstName);
         return res.status(200).json({ ok: true });
@@ -316,7 +333,7 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true });
       }
 
-      // 3. Ask Gemini AI
+      // 3. Ask Gemini AI (with auto-fallback)
       bot.sendChatAction(chatId, 'typing').catch(() => {});
       const aiReply = await askGemini(chatId, text);
       const formattedReply = formatToTelegramHTML(aiReply);
